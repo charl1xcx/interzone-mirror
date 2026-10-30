@@ -1,0 +1,29 @@
+# zot, the registry the images job copies every image into. Anyone can pull
+# through Traefik; only the account in htpasswd can push, and it pushes to
+# 127.0.0.1:5000 directly (no TLS or proxy timeouts on big layers).
+# Fill in .env (see .env.example) and htpasswd (SETUP.md, zot), then:
+#   docker network create zot_net   # once; Traefik joins it too
+#   docker compose up -d
+services:
+  zot:
+    image: ghcr.io/project-zot/zot:${ZOT_TAG}
+    container_name: zot
+    restart: unless-stopped
+    volumes:
+      - ./config.json:/etc/zot/config.json:ro
+      - ./htpasswd:/etc/zot/htpasswd:ro
+      - ./data:/var/lib/registry
+    ports:
+      - "127.0.0.1:5000:5000"
+    networks: [zot_net]
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=zot_net
+      - traefik.http.routers.zot.rule=Host(`${REGISTRY_DOMAIN}`)
+      - traefik.http.routers.zot.entrypoints=web-secure
+      - traefik.http.routers.zot.tls=true
+      - traefik.http.services.zot.loadbalancer.server.port=5000
+
+networks:
+  zot_net:
+    external: true

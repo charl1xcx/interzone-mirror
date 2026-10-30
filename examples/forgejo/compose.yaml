@@ -1,0 +1,43 @@
+# Forgejo for the pull mirrors of the playbook and its roles: public
+# read-only, nobody can sign up. Fill in .env (see .env.example), then:
+#   docker network create forgejo_net   # once; Traefik joins it too
+#   docker compose up -d
+# SETUP.md (Forgejo) has the first account, the token and the mirrors.
+services:
+  forgejo:
+    image: codeberg.org/forgejo/forgejo:${FORGEJO_TAG}
+    container_name: forgejo  # proxy.sh restarts it by this name
+    restart: unless-stopped
+    environment:
+      USER_UID: "1000"
+      USER_GID: "1000"
+      FORGEJO__database__DB_TYPE: sqlite3
+      FORGEJO__server__DOMAIN: ${FORGEJO_DOMAIN}
+      FORGEJO__server__ROOT_URL: https://${FORGEJO_DOMAIN}/
+      # No external CDN or Gravatar lookups: it must work with no internet.
+      FORGEJO__server__OFFLINE_MODE: "true"
+      FORGEJO__picture__DISABLE_GRAVATAR: "true"
+      # Anyone can browse and clone public repositories; nobody can sign up.
+      FORGEJO__security__INSTALL_LOCK: "true"
+      FORGEJO__service__DISABLE_REGISTRATION: "true"
+      FORGEJO__service__REQUIRE_SIGNIN_VIEW: "false"
+      FORGEJO__federation__ENABLED: "false"
+      # The images job sets every mirror's interval (6 hours) itself.
+      FORGEJO__mirror__DEFAULT_INTERVAL: 6h
+      FORGEJO__mirror__MIN_INTERVAL: 10m
+    volumes:
+      - ./data:/data
+      - /etc/timezone:/etc/timezone:ro
+      - /etc/localtime:/etc/localtime:ro
+    networks: [forgejo_net]
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=forgejo_net
+      - traefik.http.routers.forgejo.rule=Host(`${FORGEJO_DOMAIN}`)
+      - traefik.http.routers.forgejo.entrypoints=web-secure
+      - traefik.http.routers.forgejo.tls=true
+      - traefik.http.services.forgejo.loadbalancer.server.port=3000
+
+networks:
+  forgejo_net:
+    external: true

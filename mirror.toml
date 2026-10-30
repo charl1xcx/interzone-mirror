@@ -1,0 +1,47 @@
+# What the mirror carries. Run ./sync.sh after changing it.
+#
+# For every release and CPU below the mirror holds the upstream indexes,
+# untouched so their signatures still verify, plus the packages interzone and
+# matrix-docker-ansible-deploy install with all their dependencies. Anything
+# else a server asks for gets a 404.
+
+[mirror]
+# Files no index refers to any more are kept this long, for servers that
+# still have the previous indexes.
+keep_days = 7
+# Parallel downloads.
+workers = 8
+
+# Where each tree is copied from. Any mirror with the same layout will do.
+[upstreams]
+debian = "https://deb.debian.org/debian"
+debian-security = "https://deb.debian.org/debian-security"
+ubuntu = "http://archive.ubuntu.com/ubuntu"
+ubuntu-ports = "http://ports.ubuntu.com/ubuntu-ports"
+raspbian = "http://archive.raspbian.org/raspbian"
+archlinux = "https://geo.mirror.pkgbuild.com"
+docker = "https://download.docker.com/linux"
+pypi = "https://pypi.org"
+
+[apt]
+arches = ["amd64", "arm64"]
+debian = ["trixie", "bookworm"]
+ubuntu = ["noble", "jammy"]
+# 32-bit Raspberry Pi OS; armhf only. Pis running the 64-bit OS use Debian.
+# Docker has no Raspbian packages after bookworm.
+raspbian = ["bookworm"]
+
+[archlinux]
+enabled = true            # x86_64 only
+
+# Ansible and its dependencies, for the machine that runs interzone.
+[pypi]
+packages = ["ansible", "passlib"]
+python = ["3.10", "3.11", "3.12", "3.13", "3.14"]
+arches = ["x86_64", "aarch64"]
+
+# More packages to carry, with their dependencies, on top of what interzone
+# needs (for example ones your aux_package_definitions install).
+[extra]
+apt = []
+archlinux = []

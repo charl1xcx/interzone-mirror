@@ -1,0 +1,183 @@
+# web serves the mirror. The services in the "sync" profile fill it; run
+# them with ./sync.sh (daily, from cron or a systemd timer).
+name: interzone-mirror
+
+x-sync: &sync
+  profiles: [sync]
+  # The sync needs unrestricted internet access: pass a proxy through, and
+  # use SYNC_NETWORK=host if the proxy listens on the host's localhost.
+  network_mode: ${SYNC_NETWORK:-bridge}
+  environment:
+    http_proxy: ${http_proxy:-}
+    https_proxy: ${https_proxy:-}
+    no_proxy: ${no_proxy:-}
+  volumes:
+    - ${DATA:-./data}:/srv
+    - ${CONFIG:-./mirror.toml}:/etc/izmirror/mirror.toml:ro
+
+x-resolver: &resolver
+  <<: *sync
+  depends_on:
+    plan:
+      condition: service_completed_successfully
+
+services:
+  web:
+    image: nginx:1.29-alpine
+    restart: unless-stopped
+    networks: [interzonemirror_net]
+    volumes:
+      - ${DATA:-./data}/mirror:/srv/mirror:ro
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: interzonemirror_net
+      traefik.http.routers.interzone-mirror.entrypoints: web-secure
+      traefik.http.routers.interzone-mirror.rule: Host(`${MIRROR_HOST:-mirror.example}`)
+      traefik.http.routers.interzone-mirror.tls: "true"
+      traefik.http.services.interzone-mirror.loadbalancer.server.port: "80"
+
+  # Copies the upstream indexes and plans what to resolve.
+  plan:
+    <<: *sync
+    build: sync
+    image: interzone-mirror/sync
+    command: plan
+
+  resolve-apt:
+    <<: *resolver
+    build: {context: resolve, args: {BASE: "debian:trixie-slim"}}
+    image: interzone-mirror/resolve-apt
+    command: apt
+  resolve-archlinux:
+    <<: *resolver
+    build: {context: resolve, args: {BASE: "archlinux:base"}}
+    image: interzone-mirror/resolve-archlinux
+    command: archlinux
+
+  # Downloads the packages and publishes the new indexes.
+  fetch:
+    <<: *sync
+    image: interzone-mirror/sync
+    command: fetch
+    depends_on:
+      resolve-apt: {condition: service_completed_successfully}
+      resolve-archlinux: {condition: service_completed_successfully}
+
+  # Keeps the Forgejo git mirrors syncing every 6 hours and copies every
+  # image of the playbook's current commit that the registry lacks.
+  images:
+    profiles: [sync]
+    build: images
+    image: interzone-mirror/images
+    # Pushes to the registry's port on the host's localhost.
+    network_mode: host
+    environment:
+      http_proxy: ${http_proxy:-}
+      https_proxy: ${https_proxy:-}
+      no_proxy: ${no_proxy:-}
+      FORGEJO_URL: ${FORGEJO_URL:-}
+      REGISTRY: ${REGISTRY:-127.0.0.1:5000}
+      IZM_IMAGES: /srv/images
+    volumes:
+      - ${DATA:-./data}:/srv
+    secrets: [forgejo_token, zot_user, zot_password]
+
+  # Publishes the mirror, the images, the playbook and interzone to the
+  # IPFS swarm (images/publish_ipfs.py, IPFS.md); after the images job.
+  publish:
+    profiles: [sync]
+    image: interzone-mirror/images
+    network_mode: host
+    entrypoint: ["python3", "-u", "/app/publish_ipfs.py"]
+    environment:
+      http_proxy: ${http_proxy:-}
+      https_proxy: ${https_proxy:-}
+      no_proxy: ${no_proxy:-}
+      FORGEJO_URL: ${FORGEJO_URL:-}
+      REGISTRY: ${REGISTRY:-127.0.0.1:5000}
+      IZM_IMAGES: /srv/images
+    volumes:
+      - ${DATA:-./data}:/srv
+      - ${DATA:-./data}:/data/srv:ro  # the same files, as the ipfs node sees them
+    secrets: [forgejo_token, zot_user, zot_password, ipfs_sign]
+
+  # The swarm's entry node. Peers reach it on 4001 and as wss://IPFS_WSS_HOST;
+  # its API and gateway are for this machine only.
+  ipfs:
+    image: ipfs/kubo:v0.43.1
+    restart: unless-stopped
+    networks: [interzonemirror_net]
+    ports:
+      - "4001:4001"
+      - "127.0.0.1:5001:5001"
+      - "127.0.0.1:8090:8080"
+    environment:
+      LIBP2P_FORCE_PNET: "1"
+      LIBP2P_TCP_MUX: "false"
+      IPFS_SWARM_KEY_FILE: /run/secrets/ipfs_swarm_key
+      PUBLIC_HOST: ${IPFS_PUBLIC_HOST:-}
+      WSS_HOST: ${IPFS_WSS_HOST:-}
+    volumes:
+      - ${DATA:-./data}/ipfs:/data/ipfs
+      - ./ipfs/init.sh:/container-init.d/10-private.sh:ro
+      # The publish job adds these in place (--nocopy), which kubo allows
+      # only under its repository's parent; it reads them from here.
+      - ${DATA:-./data}:/data/srv:ro
+    secrets: [ipfs_swarm_key]
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: interzonemirror_net
+      traefik.http.routers.interzone-ipfs.entrypoints: web-secure
+      traefik.http.routers.interzone-ipfs.rule: Host(`${IPFS_WSS_HOST:-}`)
+      traefik.http.routers.interzone-ipfs.tls: "true"
+      traefik.http.services.interzone-ipfs.loadbalancer.server.port: "4002"
+
+  # Copies interzone's GitHub pull requests to Forgejo (images/github_prs.py).
+  prs:
+    profiles: [sync]
+    image: interzone-mirror/images
+    network_mode: host
+    entrypoint: ["python3", "-u", "/app/github_prs.py"]
+    environment:
+      http_proxy: ${http_proxy:-}
+      https_proxy: ${https_proxy:-}
+      no_proxy: ${no_proxy:-}
+      FORGEJO_URL: ${FORGEJO_URL:-}
+      GITHUB_REPO: ${GITHUB_REPO:-}
+      FORGEJO_REPO: ${FORGEJO_REPO:-}
+      IZM_IMAGES: /srv/images
+      DRY_RUN: ${DRY_RUN:-}
+    volumes:
+      - ${DATA:-./data}:/srv
+    secrets: [forgejo_token]
+
+  # Runs the images, publish and PR jobs and ./sync.sh every 6 hours. It drives the host's
+  # Docker, so it sees this directory at the same path: run compose from here.
+  scheduler:
+    image: docker:28.5-cli
+    restart: unless-stopped
+    working_dir: ${PWD}
+    entrypoint: ["./schedule.sh"]
+    environment:
+      http_proxy: ${http_proxy:-}
+      https_proxy: ${https_proxy:-}
+      no_proxy: ${no_proxy:-}
+      INTERVAL: ${INTERVAL:-21600}
+      GITHUB_REPO: ${GITHUB_REPO:-}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${PWD}:${PWD}
+
+# Traefik reaches web on this network.
+networks:
+  interzonemirror_net:
+    external: true
+
+# Kept out of git (see .gitignore).
+secrets:
+  forgejo_token: {file: ./secrets/forgejo-token}
+  zot_user: {file: ./secrets/zot-user}
+  zot_password: {file: ./secrets/zot-password}
+  ipfs_swarm_key: {file: ./secrets/ipfs-swarm.key}
+  ipfs_sign: {file: ./secrets/ipfs-sign.pem}
