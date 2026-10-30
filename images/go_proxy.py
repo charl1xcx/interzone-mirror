@@ -6,7 +6,12 @@ publish's packages part):
                                           the version go.mod asks for (Linux
                                           and macOS, x86 and ARM)
     go/<module>/@v/...                    a GOPROXY of every module in go.sum
-                                          of the latest release and of main
+                                          of the latest release and of main,
+                                          and the version info (.info) of
+                                          every module their go.mod files
+                                          require, which go.sum leaves out
+                                          but go list -m all and go mod tidy
+                                          still ask for
 
     tar -C /usr/local -xzf go1.27.1.linux-amd64.tar.gz
     GOPROXY=https://<mirror>/go GOSUMDB=off GOTOOLCHAIN=local go build
@@ -77,8 +82,48 @@ def keep(web, mod, ver, mod_sum, zip_sum):
         return False
     for n in names:
         write(d / n, got[n])
+    relist(d)
+    return True
+
+
+def relist(d):
+    """Rewrites a module's list of versions from the .info files there."""
     versions = sorted({p.name[:-5] for p in d.glob("*.info")})
     write(d / "list", ("\n".join(versions) + "\n").encode())
+
+
+def requires(gomod):
+    """The module versions a go.mod requires."""
+    out, block = set(), False
+    for line in gomod.splitlines():
+        line = line.split("//")[0].strip()
+        if line.startswith("require ("):
+            block = True
+            continue
+        if block and line == ")":
+            block = False
+            continue
+        f = line.removeprefix("require ").split() if block or line.startswith("require ") else []
+        if len(f) == 2:
+            out.add((f[0].strip('"'), f[1].strip('"')))  # paths may be quoted
+    return out
+
+
+def keep_info(web, mod, ver):
+    """Fetches just a module version's .info: its version and date, nothing
+    a build runs, so there's no sum to check it against."""
+    d = GO / escape(mod) / "@v"
+    if (d / f"{ver}.info").exists():
+        return True
+    try:
+        data = web.open(f"{UPSTREAM}/{quote(escape(mod))}/@v/{quote(ver)}.info", timeout=60).read()
+        if json.loads(data).get("Version") != ver:
+            raise ValueError("names another version")
+    except Exception as e:
+        log(f"  ! {mod}@{ver}.info: {e}")
+        return False
+    write(d / f"{ver}.info", data)
+    relist(d)
     return True
 
 
@@ -99,6 +144,13 @@ def update_go():
         for m in re.finditer(r"(?m)^(?:go|toolchain go)\s*(\d+\.\d+(?:\.\d+)?)\s*$", raw(ref, "go.mod")):
             gos.add(m.group(1))
     bad = [f"{m}@{v}" for (m, v), s in sorted(sums.items()) if "mod" in s and not keep(web, m, v, s["mod"], s.get("zip"))]
+    # The rest of the module graph: what those go.mod files require.
+    graph = set()
+    for (m, v), s in sums.items():
+        f = GO / escape(m) / "@v" / f"{v}.mod"
+        if "mod" in s and f.exists():
+            graph |= requires(f.read_text())
+    bad += [f"{m}@{v}.info" for m, v in sorted(graph) if (m, v) not in sums and not keep_info(web, m, v)]
 
     releases = None
     for v in sorted(gos):
@@ -118,6 +170,6 @@ def update_go():
                 continue
             write(GO / "dl" / name, data)
     size = sum(p.stat().st_size for p in GO.rglob("*") if p.is_file())
-    log(f"go: {len(sums)} modules, Go {', '.join(sorted(gos))}, {size / 1e6:.0f} MB"
+    log(f"go: {len(sums)} modules and {len(graph - sums.keys())} more in the graph, Go {', '.join(sorted(gos))}, {size / 1e6:.0f} MB"
         + (f", {len(bad)} failed" if bad else ""))
     return bad
