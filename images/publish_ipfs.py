@@ -66,20 +66,53 @@ def fingerprint(path):
     return h.hexdigest()
 
 
-def drop_stale(last):
+def stale_blocks(listing, since):
+    """Blocks in `filestore ls --file-order` output whose file is gone or
+    too short, and the blocks of files changed after `since` (ctime), which
+    need hashing to tell. Paths are the node's, relative to /data."""
+    bad, check, seen = [], [], {}
+    for line in listing.splitlines():
+        cid, size, path, offset = line.split()
+        if path not in seen:
+            try:
+                seen[path] = os.stat(SRV.parent / path)
+            except OSError:
+                seen[path] = None
+        st = seen[path]
+        if st is None or st.st_size < int(offset) + int(size):
+            bad.append(cid)
+        elif since is None or st.st_ctime > since:
+            check.append(cid)
+    return bad, check
+
+
+def drop_stale():
     """Forgets filestore blocks whose file changed or went away since it
-    was added (the package sync rewrites indexes in place); kubo refuses to
-    add a file over a stale reference. The old root's pin holds them, so it
-    goes first; the new root is pinned before anything is collected."""
-    out = ipfs("filestore", "verify", "--file-order", check=False)
-    bad = [l.split()[1] for l in out.splitlines() if l.split() and l.split()[0] != "ok"]
+    was added (the package sync replaces files); kubo refuses to add a file
+    over a stale reference. Hashing all of it took two hours of the node's
+    CPU, so only files changed since the last publish are hashed: OCI blobs
+    are named by their hash and never change, they only go away. Pins hold
+    stale blocks, so they all go first (the new root is pinned before
+    anything is collected)."""
+    since = LAST.stat().st_ctime if LAST.exists() else None
+    bad, check = stale_blocks(ipfs("filestore", "ls", "--file-order"), since)
+    for i in range(0, len(check), 500):
+        out = ipfs("filestore", "verify", *check[i:i + 500], check=False)
+        bad += [l.split()[1] for l in out.splitlines() if l.split() and l.split()[0] != "ok"]
+    log(f"filestore: {len(bad)} stale blocks, {len(check)} hashed to check")
     if not bad:
         return
-    if last.get("root"):
-        ipfs("pin", "rm", last["root"], check=False)
+    unpin_all()
     for i in range(0, len(bad), 500):
         ipfs("block", "rm", "--force", "--quiet", *bad[i:i + 500], check=False)
-    log(f"filestore: dropped {len(bad)} stale blocks")
+
+
+def unpin_all(keep=None):
+    """Only the publish pins on this node; a failed one used to leave its
+    root pinned, holding stale blocks no run could drop."""
+    for line in ipfs("pin", "ls", "--type=recursive", "-q").splitlines():
+        if line != keep:
+            ipfs("pin", "rm", line, check=False)
 
 
 def add(name, path, last, nocopy=False):
@@ -249,7 +282,7 @@ def main():
         log(f"go: {e}")
         failed.append("go modules")
     link_packages()
-    drop_stale(last)
+    drop_stale()
     # packages and oci are read in place: they only change here, just before
     # a new publish replaces the old.
     parts = {"packages": add("packages", PACKAGES, last, nocopy=True),
@@ -287,9 +320,8 @@ def main():
     (PUBLIC / "index.json").write_bytes(index)
     (PUBLIC / "index.json.sig").write_bytes(sig)
     (PUBLIC / "root").write_text(root + "\n")
-    if last.get("root") and last["root"] != root:
-        ipfs("pin", "rm", last["root"], check=False)
-        ipfs("repo", "gc", "-q")
+    unpin_all(keep=root)
+    ipfs("repo", "gc", "-q")
     ipfs("files", "rm", "-r", MFS, check=False)
     ipfs("files", "mv", MFS + ".next", MFS)
     LAST.write_text(json.dumps({**parts, "cids": cids, "commit": state["commit"], "root": root}, indent=1))
