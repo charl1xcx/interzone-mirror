@@ -349,15 +349,28 @@ def main():
     checkout(f"{FORGEJO}/{PLAYBOOK}.git", playbook, head)
     roles = requirements(playbook)
     created = [f"{o}/{r}" for o, r, _, _ in roles if ensure_mirror(o, r)]
-    if changed:
+    # Roles that failed last time need a fresh sync even if the playbook commit
+    # is unchanged: otherwise they only recover at the next 6-hourly mirror sync.
+    stale = {f[len("role "):].rpartition("@")[0] for f in state.get("failed", []) if f.startswith("role ")}
+    to_sync = [f"{o}/{r}" for o, r, _, _ in roles
+               if f"{o}/{r}" not in created and (changed or f"{o}/{r}" in stale)]
+    if to_sync:
         with ThreadPoolExecutor(8) as pool:
-            list(pool.map(sync_now, [f"{o}/{r}" for o, r, _, _ in roles if f"{o}/{r}" not in created]))
+            list(pool.map(sync_now, to_sync))
     failed = []
     for org, repo, version, name in roles:
+        url, dest = f"{FORGEJO}/{org}/{repo}.git", playbook / "roles/galaxy" / name
         try:
-            checkout(f"{FORGEJO}/{org}/{repo}.git", playbook / "roles/galaxy" / name, version)
+            try:
+                checkout(url, dest, version)
+            except subprocess.CalledProcessError:
+                # Forgejo's copy may predate the tag (sync raced or timed out):
+                # sync this one mirror again, with more patience, and retry once.
+                log(f"  {org}/{repo}: {version or 'default branch'} not on Forgejo yet, re-syncing")
+                sync_now(f"{org}/{repo}", wait=300)
+                checkout(url, dest, version)
         except subprocess.CalledProcessError:
-            log(f"! role {name}: {org}/{repo} has no {version or 'default branch'} yet")
+            log(f"! role {name}: {org}/{repo} has no {version or 'default branch'} on Forgejo, even after a re-sync")
             failed.append(f"role {org}/{repo}@{version}")
     log(f"checked out {len(roles) - len(failed)} of {len(roles)} roles")
 

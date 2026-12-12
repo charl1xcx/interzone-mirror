@@ -32,7 +32,10 @@ import jinja2
 import jinja2.meta
 import yaml
 
-IMAGE_VAR = re.compile(r"_(container|docker)_image$")
+# Also matches per-major-version variables such as postgres_container_image_v18
+# (the postgres role has no plain postgres_container_image).
+IMAGE_VAR = re.compile(r"_(container|docker)_image(_v\d+)?$")
+VERSIONED = re.compile(r"^(.*_(?:container|docker)_image)_v(\d+)$")
 SELF_BUILD_FLAG = re.compile(r"_(container|docker)_image_self_build$")
 SELF_BUILD_REPO = re.compile(r"_(container|docker)_image_self_build_repo$")
 ARCH_FACTS = {"amd64": "x86_64", "arm64": "aarch64", "arm32": "armv7l"}
@@ -202,6 +205,8 @@ def main():
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="extra variable override")
     ap.add_argument("--arch", default="amd64", choices=sorted(ARCH_FACTS), help="target architecture (default amd64)")
     ap.add_argument("--enabled-only", action="store_true", help="only components whose *_enabled resolves truthy")
+    ap.add_argument("--all-majors", action="store_true",
+                    help="list every per-major image (postgres 9.6 ... latest), not just the newest")
     ap.add_argument("--annotate", action="store_true", help="append '# variable names' to each line")
     ap.add_argument("-o", "--output", help="write the image list here (default: stdout)")
     ap.add_argument("--git-repos-out", metavar="FILE", help="also write self-build source repo URLs here")
@@ -251,9 +256,20 @@ def main():
         except ResolveError:
             return True  # cannot tell: keep it
 
+    # Per-major variables (postgres_container_image_v9 ... _v18): keep only the newest
+    # major of each family unless --all-majors is given.
+    newest = {}
+    for name in variables:
+        m = VERSIONED.match(name)
+        if m:
+            newest[m[1]] = max(newest.get(m[1], 0), int(m[2]))
+
     images, unresolved, invalid = {}, {}, {}
     for name in sorted(variables):
         if not IMAGE_VAR.search(name) or not enabled(name, IMAGE_VAR):
+            continue
+        m = VERSIONED.match(name)
+        if m and not args.all_majors and int(m[2]) < newest[m[1]]:
             continue
         try:
             ref = resolver.get(name)
