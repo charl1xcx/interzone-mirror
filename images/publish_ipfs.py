@@ -30,6 +30,7 @@ from urllib.request import build_opener
 
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
+from apps import update_apps
 from go_proxy import update_go
 from mdad_images import (FORGEJO, PLAYBOOK, REGISTRY, STATE, WORK, api, direct, git, log, requirements,
                          secret, split, zot_authfile)
@@ -281,6 +282,11 @@ def main():
     except Exception as e:
         log(f"go: {e}")
         failed.append("go modules")
+    try:
+        failed += update_apps()  # under packages too
+    except Exception as e:
+        log(f"apps: {e}")
+        failed.append("android apps")
     link_packages()
     drop_stale()
     # packages and oci are read in place: they only change here, just before

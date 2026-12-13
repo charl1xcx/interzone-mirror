@@ -283,6 +283,11 @@ EXCLUDED = {
 }
 
 
+# Images interzone runs itself, besides the playbook's (backup buddies,
+# internal/deploy/buddy.go); keep in step with its tags.
+EXTRA = {"docker.io/restic/restic:0.20.0", "docker.io/restic/rest-server:0.15.0"}
+
+
 def drop_excluded():
     """Deletes every tag of an excluded image from the registry; zot's GC
     frees the blobs."""
@@ -375,7 +380,7 @@ def main():
     log(f"checked out {len(roles) - len(failed)} of {len(roles)} roles")
 
     digests = state.get("digests", {})
-    refs = [r for r in list_images(playbook) if split(r)[1] not in EXCLUDED]
+    refs = [r for r in sorted(set(list_images(playbook)) | EXTRA) if split(r)[1] not in EXCLUDED]
     drop_excluded()
     failed += mirror_images(refs, digests)
     STATE.write_text(json.dumps({"commit": head, "failed": failed, "digests": digests, "refs": refs, "checked": time.strftime(
